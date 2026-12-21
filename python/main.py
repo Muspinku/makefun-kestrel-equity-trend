@@ -197,6 +197,27 @@ def stock_closes(symbol):
     return [float(c) for c in closes if c]
 
 
+def realized_vol(closes, window=24):
+    """Per-bar return stdev over the recent window; 0 when unknown."""
+    if len(closes) < window + 1:
+        return 0.0
+    rets = [closes[i] / closes[i - 1] - 1 for i in range(-window, 0)]
+    mean = sum(rets) / len(rets)
+    return (sum((r - mean) ** 2 for r in rets) / len(rets)) ** 0.5
+
+
+def vol_scale(closes):
+    """Gamma=10 sizing: halve exposure when per-bar vol doubles past calm.
+
+    Calm reference is 0.35% per bar; scale is clamped to [0.4, 1.0] so a
+    volatility spike cuts size before the stop-loss has to.
+    """
+    vol = realized_vol(closes)
+    if vol <= 0:
+        return 1.0
+    return max(0.4, min(1.0, 0.0035 / vol))
+
+
 def signal(closes):
     """+1 trend long, +0.5 dip long, -1 trend short, 0 flat."""
     if len(closes) < 40:
@@ -252,14 +273,15 @@ def main():
         save_state(st)
 
     # market data + signals
-    signals, prices = {}, {}
+    signals, prices, scales = {}, {}, {}
     for sym, (pair, _w) in CFG["universe"].items():
         try:
             closes = crypto_closes(pair) if RACE == "crypto" else stock_closes(sym)
             signals[sym], prices[sym] = signal(closes)
+            scales[sym] = vol_scale(closes)
         except Exception as e:
             log("data failed", sym, repr(e)[:120])
-            signals[sym], prices[sym] = 0.0, None
+            signals[sym], prices[sym], scales[sym] = 0.0, None, 1.0
     log("signals", {s: signals[s] for s in signals},
         "prices", {s: (round(prices[s], 4) if prices[s] else None) for s in prices})
 
@@ -307,7 +329,7 @@ def main():
         sig = signals[sym]
         if sig < 0 and not (CFG["allow_short"] and sym in CFG.get("shortable", set())):
             sig = 0.0
-        target = sig * weight * max_exposure
+        target = sig * weight * max_exposure * scales.get(sym, 1.0)
         if sig < 0:
             target *= 0.5
         current = qty * (mark or price)
