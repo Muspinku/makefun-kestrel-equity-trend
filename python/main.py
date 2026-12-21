@@ -131,6 +131,18 @@ def place_order(key, st, body):
         except urllib.error.HTTPError as e:
             detail = e.read().decode(errors="ignore")[:300]
             log("order HTTP", e.code, body["symbol"], body["side"], detail)
+            if e.code == 422 and "volume_cap" in detail:
+                # Venue caps an order at 10% of last-minute volume / touch
+                # size: halve and retry with a fresh tagged id.
+                smaller = dict(body)
+                if "notional" in smaller and float(smaller["notional"]) > 400:
+                    smaller["notional"] = f"{float(smaller['notional']) / 2:.2f}"
+                elif "qty" in smaller:
+                    smaller["qty"] = f"{float(smaller['qty']) / 2:.8f}".rstrip("0").rstrip(".")
+                else:
+                    return None
+                log("volume_cap: retrying smaller", smaller.get("notional") or smaller.get("qty"))
+                return place_order(key, st, smaller)
             if e.code in (400, 403, 404, 409, 422):
                 return None
             time.sleep(4)
@@ -336,6 +348,12 @@ def main():
         delta = target - current
         if abs(delta) < REBALANCE_BAND_USD:
             continue
+        # Stage entries/exits in <=$900 slices: respects the venue volume
+        # cap, averages entry price, and builds fills without churn.
+        if delta > 900:
+            delta = 900.0
+        elif delta < -900 and target != 0:
+            delta = -900.0
         if delta > 0 and qty >= 0:
             body = {"symbol": sym, "asset_class": CFG["asset_class"], "side": "buy",
                     "type": "market", "notional": f"{delta:.2f}", "time_in_force": "gtc"}
